@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Feedback Collector</title>
+<style>
+:root{--accent:#2f6fed;--line:#dde3ee;--muted:#667085;--bg:#f5f7fb;--ink:#1d2433}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+header{background:var(--accent);color:#fff;padding:14px 20px}
+header h1{margin:0;font-size:20px}
+main{max-width:720px;margin:24px auto;padding:0 16px}
+.card{background:#fff;border:1px solid var(--line);border-radius:12px;padding:20px;margin-bottom:16px}
+input,textarea{width:100%;padding:10px;border:1px solid var(--line);border-radius:8px;font:inherit;margin:6px 0 12px}
+label{display:block}label span{font-weight:600}
+button{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:10px 16px;font:inherit;cursor:pointer;margin:4px 4px 4px 0}
+button.secondary{background:#e8edf7;color:var(--ink)}
+button.danger{background:#c83c3c}
+button:disabled{opacity:.5}
+.msg{color:#b00020;min-height:1.2em}
+.muted{color:var(--muted)}
+.live{font-size:13px;color:var(--muted)}
+.link{word-break:break-all;background:#f0f4ff;padding:8px;border-radius:8px;margin:8px 0}
+.badge{display:inline-block;background:#e8f0ff;color:var(--accent);border-radius:999px;padding:2px 10px;font-size:13px;margin-right:8px}
+.badge.once{background:#f1f1f1;color:var(--muted)}
+ul{list-style:none;padding:0}
+li{padding:10px 0;border-bottom:1px solid var(--line)}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+</style>
+</head>
+<body>
+<header><h1>Feedback Collector</h1></header>
+<main id="app"></main>
+<script>
+'use strict';
+const app = document.getElementById('app');
+const MAX_ANS = 2000;
+const COMPACT_AT = 300;
+let timer = null;
+
+// ---------- helpers ----------
+// Builds DOM nodes. User text is always inserted as text, never as HTML.
+function h(tag, props = {}, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === 'class') n.className = v;
+    else if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
+    else n.setAttribute(k, v);
+  }
+  for (const c of kids.flat()) if (c != null) n.append(c);
+  return n;
+}
+function message(text) {
+  stopTimer();
+  app.replaceChildren(h('section', { class: 'card' }, h('p', {}, text)));
+}
+function nav(hash) {
+  const same = location.hash === hash;
+  location.hash = hash;
+  if (same) route();
+}
+async function api(path, opts = {}) {
+  let r;
+  try {
+    r = await fetch(path, { ...opts, headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) } });
+  } catch {
+    throw new Error('Cannot reach the server. Open the app from your Vercel link.');
+  }
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) { const e = new Error(data.error || 'Something went wrong.'); e.status = r.status; throw e; }
+  return data;
+}
+function rid() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(10)), b => b.toString(36).padStart(2, '0')).join('');
+}
+async function copyText(text, btn) {
+  let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; } catch {}
+  if (!ok) {
+    const ta = h('textarea', { style: 'position:fixed;opacity:0' });
+    ta.value = text;
+    document.body.append(ta);
+    ta.select();
+    try { ok = document.execCommand('copy'); } catch {}
+    ta.remove();
+  }
+  if (btn) {
+    const old = btn.textContent;
+    btn.textContent = ok ? 'Copied!' : 'Copy failed: select the text and copy it';
+    setTimeout(() => (btn.textContent = old), 2000);
+  }
+}
+function download(name, type, text) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = h('a', { href: url, download: name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+function toCsv(data) {
+  const esc = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const rows = [['submitted_at', 'language', ...data.form.questions].map(esc).join(',')];
+  for (const r of data.responses) rows.push([new Date(r.t).toISOString(), r.lang, ...r.a].map(esc).join(','));
+  return '\ufeff' + rows.join('\r\n');
+}
+function stopTimer() { if (timer) { clearInterval(timer); timer = null; } }
+const baseUrl = () => location.href.split('#')[0];
+
+// ---------- consolidation (groups similar answers in any language) ----------
+const grams = t => {
+  const s = t.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, ' ').trim();
+  const g = new Set();
+  for (let i = 0; i < s.length - 1; i++) g.add(s.slice(i, i + 2));
+  if (s.length === 1) g.add(s);
+  return g;
+};
+function alike(a, b) {
+  let inter = 0;
+  for (const x of a) if (b.has(x)) inter++;
+  const union = a.size + b.size - inter;
+  return union > 0 && inter / union >= 0.6;
+}
+function consolidate(form, clusters, responses) {
+  return form.questions.map((_, q) => {
+    const cl = (clusters[q] || []).map(c => ({ text: c.text, count: c.count, langs: [...c.langs], g: grams(c.text) }));
+    for (const r of responses) {
+      const t = r.a[q], g = grams(t);
+      const hit = cl.find(c => c.text === t || alike(c.g, g));
+      if (hit) {
+        hit.count++;
+        if (!hit.langs.includes(r.lang)) hit.langs.push(r.lang);
+      } else {
+        cl.push({ text: t, count: 1, langs: [r.lang], g });
+      }
+    }
+    return cl.sort((a, b) => b.count - a.count).map(({ text, count, langs }) => ({ text, count, langs }));
+  });
+}
+
+// ---------- respondent view ----------
+async function viewRespond(id) {
+  let form;
+  try { form = await api(`/api/project?id=${id}`); }
+  catch (e) { return message(e.status === 404 ? 'This feedback form does not exist.' : e.message); }
+
+  const inputs = form.questions.map(() => h('textarea', { rows: '4', maxlength: String(MAX_ANS) }));
+  const msg = h('p', { class: 'msg' });
+  const send = async (e) => {
+    const answers = inputs.map(i => i.value.trim());
+    if (answers.some(a => !a)) { msg.textContent = 'Please answer every question.'; return; }
+    e.target.disabled = true;
+    try {
+      await api(`/api/respond?id=${id}`, {
+        method: 'POST',
+        body: JSON.stringify({ rid: rid(), lang: navigator.language || 'und', answers }),
+      });
+    } catch (err) {
+      if (err.status !== 409) { msg.textContent = err.message; e.target.disabled = false; return; }
+    }
+    app.replaceChildren(h('section', { class: 'card' },
+      h('h2', {}, 'Thank you!'),
+      h('p', {}, 'Your feedback was received.')));
+  };
+
+  app.replaceChildren(h('section', { class: 'card' },
+    h('h2', {}, form.title),
+    form.purpose ? h('p', { class: 'muted' }, form.purpose) : null,
+    h('p', { class: 'muted' }, 'Answer in any language. You can edit your answers before sending.'),
+    ...form.questions.map((q, i) => h('label', {}, h('span', {}, q), inputs[i])),
+    h('button', { onclick: send }, 'Submit feedback'), msg));
+}
+
+// ---------- owner: home (create or open a project) ----------
+function viewHome() {
+  stopTimer();
+  const title = h('input', { placeholder: 'Topic / title', maxlength: '200' });
+  const purpose = h('textarea', { rows: '3', placeholder: 'Why are you collecting feedback?', maxlength: '2000' });
+  const qs = h('textarea', { rows: '6', placeholder: 'Questions, one per line (up to 20)', maxlength: '6000' });
+  const msg = h('p', { class: 'msg' });
+  const keyIn = h('input', { type: 'password', placeholder: 'Owner key (id.key)', autocomplete: 'off' });
+  const msg2 = h('p', { class: 'msg' });
+
+  const create = async (e) => {
+    const questions = qs.value.split('\n').map(s => s.trim()).filter(Boolean);
+    if (!title.value.trim() || !questions.length) { msg.textContent = 'Enter a title and at least one question.'; return; }
+    e.target.disabled = true;
+    try {
+      const data = await api('/api/project', {
+        method: 'POST',
+        body: JSON.stringify({ title: title.value, purpose: purpose.value, questions }),
+      });
+      localStorage.setItem('owner:' + data.id, data.ownerKey);
+      showCreated(data.id, data.ownerKey);
+    } catch (err) { msg.textContent = err.message; e.target.disabled = false; }
+  };
+
+  const openKey = () => {
+    const m = /^([a-f0-9]{12})\.([a-f0-9]{48})$/.exec(keyIn.value.trim());
+    if (!m) { msg2.textContent = 'That key is not valid.'; return; }
+    localStorage.setItem('owner:' + m[1], keyIn.value.trim());
+    nav('#o=' + m[1]);
+  };
+
+  app.replaceChildren(
+    h('section', { class: 'card' },
+      h('h2', {}, 'Create a feedback project'),
+      title, purpose, qs,
+      h('button', { onclick: create }, 'Create'), msg),
+    h('section', { class: 'card' },
+      h('h2', {}, 'Open an existing project'),
+      h('p', { class: 'muted' }, 'Paste the owner key you saved when you created the project.'),
+      keyIn,
+      h('button', { class: 'secondary', onclick: openKey }, 'Open'), msg2));
+}
+
+function showCreated(id, ownerKey) {
+  stopTimer();
+  const respondLink = baseUrl() + '#f=' + id;
+  app.replaceChildren(
+    h('section', { class: 'card' },
+      h('h2', {}, 'Project created'),
+      h('p', {}, 'Share this link with respondents:'),
+      h('div', { class: 'link' }, respondLink),
+      h('div', { class: 'row' }, h('button', { class: 'secondary', onclick: e => copyText(respondLink, e.target) }, 'Copy link'))),
+    h('section', { class: 'card' },
+      h('h2', {}, 'Owner key'),
+      h('p', { class: 'msg' }, 'Save this key. You need it to open your dashboard on any device. It is shown only now.'),
+      h('div', { class: 'link' }, ownerKey),
+      h('div', { class: 'row' },
+        h('button', { class: 'secondary', onclick: e => copyText(ownerKey, e.target) }, 'Copy key'),
+        h('button', { onclick: () => nav('#o=' + id) }, 'Open dashboard'))));
+}
+
+// ---------- owner: dashboard (auto-refreshes every 10 seconds) ----------
+async function viewOwner(id) {
+  stopTimer(); // prevents timers from stacking up on every refresh
+  const key = localStorage.getItem('owner:' + id);
+  if (!key) return viewOpenOwner(id);
+
+  let data;
+  try {
+    data = await api(`/api/owner?id=${id}`, { headers: { 'x-owner-key': key } });
+  } catch (e) {
+    if (e.status === 401) {
+      localStorage.removeItem('owner:' + id);
+      return viewOpenOwner(id, 'That owner key is wrong.');
+    }
+    return message(e.status === 404 ? 'This project does not exist.' : e.message);
+  }
+
+  const cons = consolidate(data.form, data.clusters, data.responses);
+
+  // Automatically save space: store the summary and remove raw responses
+  if (data.responses.length >= COMPACT_AT) {
+    try {
+      await api(`/api/owner?id=${id}`, {
+        method: 'POST',
+        headers: { 'x-owner-key': key },
+        body: JSON.stringify({
+          action: 'compact',
+          count: data.responses.length,
+          clusters: cons.map(list => list.map(({ text, count, langs }) => ({ text, count, langs }))),
+        }),
+      });
+    } catch {}
+    return viewOwner(id);
+  }
+
+  const respondLink = baseUrl() + '#f=' + id;
+  const total = data.total + data.responses.length;
+
+  const sections = cons.map((items, i) => h('section', { class: 'card' },
+    h('h3', {}, data.form.questions[i]),
+    items.length
+      ? h('ul', {}, items.map(c => h('li', {},
+          h('span', { class: c.count > 1 ? 'badge' : 'badge once' },
+            c.count > 1 ? `×${c.count} repeated` : 'mentioned once'),
+          c.text,
+          h('div', { class: 'muted' }, c.langs.join(', ')))))
+      : h('p', { class: 'muted' }, 'No feedback yet.')));
+
+  const del = async () => {
+    if (!confirm('Delete this project and all its feedback permanently?')) return;
+    try {
+      await api(`/api/owner?id=${id}`, { method: 'DELETE', headers: { 'x-owner-key': key } });
+      localStorage.removeItem('owner:' + id);
+      nav('');
+    } catch (e) { alert(e.message); }
+  };
+
+  app.replaceChildren(
+    h('section', { class: 'card' },
+      h('h2', {}, data.form.title),
+      data.form.purpose ? h('p', { class: 'muted' }, data.form.purpose) : null,
+      h('p', {}, `Total responses: ${total}`),
+      h('p', { class: 'live' }, 'Updates automatically every 10 seconds.'),
+      h('p', {}, 'Share this link with respondents:'),
+      h('div', { class: 'link' }, respondLink),
+      h('div', { class: 'row' }, h('button', { class: 'secondary', onclick: e => copyText(respondLink, e.target) }, 'Copy link'))),
+    ...sections,
+    h('section', { class: 'card' },
+      h('div', { class: 'row' },
+        h('button', { class: 'secondary', onclick: () => download(`feedback-${id}.csv`, 'text/csv;charset=utf-8', toCsv(data)) }, 'Export CSV'),
+        h('button', { class: 'secondary', onclick: () => download(`feedback-${id}.json`, 'application/json', JSON.stringify({
+          form: data.form, totalResponses: total, summary: cons, responses: data.responses }, null, 2)) }, 'Export JSON'),
+        h('button', { class: 'secondary', onclick: () => nav('') }, 'Home'),
+        h('button', { class: 'danger', onclick: del }, 'Delete project'))));
+
+  timer = setInterval(() => { if (location.hash === '#o=' + id) viewOwner(id); }, 10000);
+}
+
+function viewOpenOwner(id, note = '') {
+  stopTimer();
+  const keyIn = h('input', { type: 'password', placeholder: 'Owner key (id.key)', autocomplete: 'off' });
+  const msg = h('p', { class: 'msg' }, note);
+  const open = () => {
+    const m = /^([a-f0-9]{12})\.([a-f0-9]{48})$/.exec(keyIn.value.trim());
+    if (!m || m[1] !== id) { msg.textContent = 'That key does not match this project.'; return; }
+    localStorage.setItem('owner:' + id, keyIn.value.trim());
+    viewOwner(id);
+  };
+  app.replaceChildren(h('section', { class: 'card' },
+    h('h2', {}, 'Enter your owner key'),
+    h('p', { class: 'muted' }, 'Paste the owner key you saved when you created this project.'),
+    keyIn,
+    h('button', { onclick: open }, 'Open dashboard'), msg));
+}
+
+// ---------- routing ----------
+function route() {
+  stopTimer();
+  const m = /^#([fo])=([a-f0-9]{12})$/.exec(location.hash);
+  if (m && m[1] === 'f') return viewRespond(m[2]);
+  if (m && m[1] === 'o') return viewOwner(m[2]);
+  viewHome();
+}
+
+addEventListener('hashchange', route);
+route();
+</script>
+</body>
+</html>

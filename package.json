@@ -1,0 +1,7 @@
+{
+  "name": "feedback-collector",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Multilingual feedback collector with live dashboard (Vercel + Redis)",
+  "engines": { "node": ">=18" }
+}
